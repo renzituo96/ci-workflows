@@ -1,0 +1,393 @@
+name: Reusable Spring Boot + Vue Docker CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "项目英文名（用于拼接 GHCR 镜像名与部署并发锁，如 minishop）"
+        required: true
+        type: string
+      deploy_branch:
+        description: "触发构建镜像与部署的主分支名"
+        required: false
+        type: string
+        default: "main"
+      frontend_dir:
+        description: "前端源码目录"
+        required: false
+        type: string
+        default: "frontend"
+      backend_dir:
+        description: "后端源码目录"
+        required: false
+        type: string
+        default: "backend"
+      node_version:
+        description: "前端 Node.js 版本"
+        required: false
+        type: string
+        default: "22"
+      pnpm_version:
+        description: "前端 pnpm 版本"
+        required: false
+        type: string
+        default: "11"
+      java_version:
+        description: "后端 JDK 版本"
+        required: false
+        type: string
+        default: "21"
+      schema_sql:
+        description: "首次建表 SQL 路径（留空则跳过）"
+        required: false
+        type: string
+        default: "backend/src/main/resources/sql/schema.sql"
+      data_sql:
+        description: "首次演示数据 SQL 路径（留空则跳过）"
+        required: false
+        type: string
+        default: "backend/src/main/resources/sql/data.sql"
+      health_check_path:
+        description: "部署后健康检查的后端接口路径（留空则仅检查首页 /）"
+        required: false
+        type: string
+        default: "/api/categories/tree"
+      health_check_keyword:
+        description: "健康检查响应内容需包含的关键字（留空则只校验 HTTP 200）"
+        required: false
+        type: string
+        default: '"code":200'
+      mirror_mysql_to_ghcr:
+        description: "是否自动转存 mysql:8.0 到 GHCR（国内服务器防 Docker Hub 超时）"
+        required: false
+        type: boolean
+        default: true
+      enable_deploy:
+        description: "是否自动部署到云服务器（新项目暂未买服务器时可先设 false）"
+        required: false
+        type: boolean
+        default: true
+
+    secrets:
+      SERVER_HOST:
+        required: false
+      SERVER_PORT:
+        required: false
+      SERVER_USER:
+        required: false
+      SERVER_SSH_KEY:
+        required: false
+      SERVER_DEPLOY_DIR:
+        required: false
+      PROD_ENV_FILE:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # =========================================================
+  # Job 1：前端 CI（依赖锁检查 + 类型检查 + 构建）
+  # =========================================================
+  frontend-ci:
+    name: Frontend CI (TypeCheck & Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.frontend_dir }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: pnpm
+          cache-dependency-path: ${{ inputs.frontend_dir }}/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check and build
+        run: pnpm run build
+
+  # =========================================================
+  # Job 2：后端 CI（临时 MySQL 8 + 导入 SQL + 集成测试）
+  # =========================================================
+  backend-ci:
+    name: Backend CI (MySQL 8 Integration Tests)
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_root_password --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+          cache: maven
+          cache-dependency-path: ${{ inputs.backend_dir }}/pom.xml
+
+      - name: Initialize MySQL schema and seed data
+        if: inputs.schema_sql != '' || inputs.data_sql != ''
+        env:
+          MYSQL_PWD: ci_root_password
+          SCHEMA_SQL: ${{ inputs.schema_sql }}
+          DATA_SQL: ${{ inputs.data_sql }}
+        run: |
+          if ! command -v mysql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y mysql-client
+          fi
+          if [ -n "$SCHEMA_SQL" ]; then
+            mysql -h 127.0.0.1 -P 3306 -u root --default-character-set=utf8mb4 < "$SCHEMA_SQL"
+          fi
+          if [ -n "$DATA_SQL" ]; then
+            mysql -h 127.0.0.1 -P 3306 -u root --default-character-set=utf8mb4 < "$DATA_SQL"
+          fi
+
+      - name: Run full backend test suite
+        working-directory: ${{ inputs.backend_dir }}
+        env:
+          SPRING_DATASOURCE_PASSWORD: ci_root_password
+        run: mvn -B test
+
+  # =========================================================
+  # Job 3：构建前后端 Docker 镜像并推送至 GHCR
+  # =========================================================
+  build-and-push:
+    name: Build & Push Docker Images
+    needs: [frontend-ci, backend-ci]
+    if: (github.event_name == 'push' && github.ref == format('refs/heads/{0}', inputs.deploy_branch)) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Generate image names and tag
+        id: meta
+        env:
+          RAW_APP_NAME: ${{ inputs.app_name }}
+        run: |
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          APP=$(echo "${RAW_APP_NAME}" | tr '[:upper:]' '[:lower:]')
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "backend_image=ghcr.io/${OWNER}/${APP}-backend" >> "$GITHUB_OUTPUT"
+          echo "web_image=ghcr.io/${OWNER}/${APP}-web" >> "$GITHUB_OUTPUT"
+          echo "mysql_image=ghcr.io/${OWNER}/${APP}-mysql:8.0" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mirror mysql:8.0 to GHCR (only if absent)
+        if: inputs.mirror_mysql_to_ghcr
+        env:
+          MYSQL_IMAGE: ${{ steps.meta.outputs.mysql_image }}
+        run: |
+          if ! docker manifest inspect "$MYSQL_IMAGE" >/dev/null 2>&1; then
+            docker pull mysql:8.0
+            docker tag mysql:8.0 "$MYSQL_IMAGE"
+            docker push "$MYSQL_IMAGE"
+          fi
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.backend
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.backend_image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.backend_image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ inputs.app_name }}-backend
+          cache-to: type=gha,mode=max,scope=${{ inputs.app_name }}-backend
+
+      - name: Build and push web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.web
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.web_image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.web_image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ inputs.app_name }}-web
+          cache-to: type=gha,mode=max,scope=${{ inputs.app_name }}-web
+
+  # =========================================================
+  # Job 4：部署镜像到服务器 + 健康检查（不干预已有数据库内容）
+  # =========================================================
+  deploy:
+    name: Deploy Images to Production
+    needs: [build-and-push]
+    if: inputs.enable_deploy && needs.build-and-push.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ inputs.app_name }}-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout deployment files
+        uses: actions/checkout@v4
+
+      - name: Deploy latest backend & web images via SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_DEPLOY_DIR: ${{ secrets.SERVER_DEPLOY_DIR }}
+          PROD_ENV_FILE: ${{ secrets.PROD_ENV_FILE }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SCHEMA_SQL: ${{ inputs.schema_sql }}
+          DATA_SQL: ${{ inputs.data_sql }}
+          HEALTH_CHECK_PATH: ${{ inputs.health_check_path }}
+          HEALTH_CHECK_KEYWORD: ${{ inputs.health_check_keyword }}
+        run: |
+          set -euo pipefail
+
+          # 校验必填部署 Secrets，缺项时直接给出清晰报错
+          for var in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_DEPLOY_DIR PROD_ENV_FILE; do
+            if [ -z "${!var:-}" ]; then
+              echo "ERROR: Missing required repository secret: $var"
+              exit 1
+            fi
+          done
+          SERVER_PORT="${SERVER_PORT:-22}"
+
+          # 1. 配置临时 SSH 私钥与主机指纹
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+          # 2. 创建部署目录并同步 docker-compose.yml 与初始 SQL（仅空库首次启动生效）
+          if [ -n "$SCHEMA_SQL" ] || [ -n "$DATA_SQL" ]; then
+            ssh -p "$SERVER_PORT" -i ~/.ssh/id_deploy \
+              "$SERVER_USER@$SERVER_HOST" \
+              "mkdir -p '$SERVER_DEPLOY_DIR/sql'"
+          else
+            ssh -p "$SERVER_PORT" -i ~/.ssh/id_deploy \
+              "$SERVER_USER@$SERVER_HOST" \
+              "mkdir -p '$SERVER_DEPLOY_DIR'"
+          fi
+
+          scp -P "$SERVER_PORT" -i ~/.ssh/id_deploy \
+            docker-compose.yml \
+            "$SERVER_USER@$SERVER_HOST:$SERVER_DEPLOY_DIR/docker-compose.yml"
+
+          if [ -n "$SCHEMA_SQL" ]; then
+            scp -P "$SERVER_PORT" -i ~/.ssh/id_deploy \
+              "$SCHEMA_SQL" \
+              "$SERVER_USER@$SERVER_HOST:$SERVER_DEPLOY_DIR/sql/01-schema.sql"
+          fi
+          if [ -n "$DATA_SQL" ]; then
+            scp -P "$SERVER_PORT" -i ~/.ssh/id_deploy \
+              "$DATA_SQL" \
+              "$SERVER_USER@$SERVER_HOST:$SERVER_DEPLOY_DIR/sql/02-data.sql"
+          fi
+
+          # 3. 写入 .env、拉取新镜像、重建容器并健康检查
+          ENV_B64=$(printf '%s' "$PROD_ENV_FILE" | base64 -w 0)
+
+          {
+            printf 'DEPLOY_DIR=%q\n' "$SERVER_DEPLOY_DIR"
+            printf 'IMAGE_TAG=%q\n' "$IMAGE_TAG"
+            printf 'GHCR_USER=%q\n' "$GHCR_USER"
+            printf 'GHCR_TOKEN=%q\n' "$GHCR_TOKEN"
+            printf 'ENV_B64=%q\n' "$ENV_B64"
+            printf 'HEALTH_CHECK_PATH=%q\n' "$HEALTH_CHECK_PATH"
+            printf 'HEALTH_CHECK_KEYWORD=%q\n' "$HEALTH_CHECK_KEYWORD"
+            cat <<'EOF'
+          set -euo pipefail
+          cd "$DEPLOY_DIR"
+
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+          printf '%s' "$ENV_B64" | base64 -d > .env
+          chmod 600 .env
+
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          echo "Pulling images with tag: ${IMAGE_TAG}"
+
+          if docker compose ps --status running --services | grep -qx "mysql"; then
+            IMAGE_TAG="$IMAGE_TAG" docker compose pull backend web
+            IMAGE_TAG="$IMAGE_TAG" docker compose up -d --no-deps backend web
+          else
+            IMAGE_TAG="$IMAGE_TAG" docker compose pull
+            IMAGE_TAG="$IMAGE_TAG" docker compose up -d
+          fi
+
+          WEB_PORT=$(grep -E '^WEB_PORT=' .env 2>/dev/null | cut -d '=' -f2 | tr -d '\r" ' || true)
+          WEB_PORT=${WEB_PORT:-80}
+
+          echo "Waiting for service (http://127.0.0.1:${WEB_PORT}) to become healthy..."
+          HEALTHY=0
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${WEB_PORT}/" >/dev/null; then
+              if [ -z "$HEALTH_CHECK_PATH" ]; then
+                HEALTHY=1
+              else
+                RESP=$(curl -fsS "http://127.0.0.1:${WEB_PORT}${HEALTH_CHECK_PATH}" 2>/dev/null || true)
+                if [ -n "$RESP" ]; then
+                  if [ -z "$HEALTH_CHECK_KEYWORD" ] || printf '%s' "$RESP" | grep -qF "$HEALTH_CHECK_KEYWORD"; then
+                    HEALTHY=1
+                  fi
+                fi
+              fi
+            fi
+
+            if [ "$HEALTHY" -eq 1 ]; then
+              echo "Health check passed on attempt ${i}! Deployed tag: ${IMAGE_TAG}"
+              break
+            fi
+            sleep 3
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "Health check FAILED! Dumping recent logs:"
+            docker compose logs --tail=80 mysql backend web
+            exit 1
+          fi
+
+          docker image prune -f
+          EOF
+          } | ssh -p "$SERVER_PORT" -i ~/.ssh/id_deploy "$SERVER_USER@$SERVER_HOST" "bash -s"
