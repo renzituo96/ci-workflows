@@ -1,73 +1,91 @@
+# ==============================================================================
+# 中心可复用工作流模板（Spring Boot + Vue + Docker Compose + GHCR）
+# ------------------------------------------------------------------------------
+# 【重要说明：日常开新项目时完全无需修改本文件！】
+#   - 单个项目的差异配置（项目名、JDK/Node 版本、目录、健康检查接口等），
+#     一律在业务仓库自己的 .github/workflows/ci-cd.yml 里通过 with: 传参覆盖。
+#   - 只有当你希望【全局统一升级所有业务项目的 CI/CD 规则】时（例如统一升级
+#     Action 版本、调整健康检查策略、新增飞书/钉钉通知），才需要修改本文件。
+#   - 修改本文件后，如需让所有引用 @v1 的项目立即生效，请刷新 v1 标签：
+#       git tag -f v1 && git push -f origin v1
+# ==============================================================================
+
+# 【无需修改】模板工作流名称
 name: Reusable Spring Boot + Vue Docker CI/CD
 
+# 【无需修改】固定为 workflow_call，表示本文件只供其他业务仓库通过 uses: 调用
 on:
   workflow_call:
+    # 【全局调优时按需修改】对外暴露的可配置参数与全局默认值
+    # 如需为未来所有新项目新增开关或修改默认版本号，可在此增改；删改已有参数名会影响老项目
     inputs:
       app_name:
-        description: "项目英文名（用于拼接 GHCR 镜像名与部署并发锁，如 minishop）"
+        description: "【调用方必传】项目英文名（用于拼接 GHCR 镜像名与部署并发锁，如 minishop）"
         required: true
         type: string
       deploy_branch:
-        description: "触发构建镜像与部署的主分支名"
+        description: "【调用方按需传】触发构建镜像与部署的主分支名"
         required: false
         type: string
         default: "main"
       frontend_dir:
-        description: "前端源码目录"
+        description: "【调用方按需传】前端源码目录"
         required: false
         type: string
         default: "frontend"
       backend_dir:
-        description: "后端源码目录"
+        description: "【调用方按需传】后端源码目录"
         required: false
         type: string
         default: "backend"
       node_version:
-        description: "前端 Node.js 版本"
+        description: "【调用方按需传】前端 Node.js 版本"
         required: false
         type: string
         default: "22"
       pnpm_version:
-        description: "前端 pnpm 版本"
+        description: "【调用方按需传】前端 pnpm 版本"
         required: false
         type: string
         default: "11"
       java_version:
-        description: "后端 JDK 版本"
+        description: "【调用方按需传】后端 JDK 版本"
         required: false
         type: string
         default: "21"
       schema_sql:
-        description: "首次建表 SQL 路径（留空则跳过）"
+        description: "【调用方按需传】首次建表 SQL 路径（留空则跳过）"
         required: false
         type: string
         default: "backend/src/main/resources/sql/schema.sql"
       data_sql:
-        description: "首次演示数据 SQL 路径（留空则跳过）"
+        description: "【调用方按需传】首次演示数据 SQL 路径（留空则跳过）"
         required: false
         type: string
         default: "backend/src/main/resources/sql/data.sql"
       health_check_path:
-        description: "部署后健康检查的后端接口路径（留空则仅检查首页 /）"
+        description: "【调用方按需传】部署后健康检查的后端接口路径（留空则仅检查首页 /）"
         required: false
         type: string
         default: "/api/categories/tree"
       health_check_keyword:
-        description: "健康检查响应内容需包含的关键字（留空则只校验 HTTP 200）"
+        description: "【调用方按需传】健康检查响应内容需包含的关键字（留空则只校验 HTTP 200）"
         required: false
         type: string
         default: '"code":200'
       mirror_mysql_to_ghcr:
-        description: "是否自动转存 mysql:8.0 到 GHCR（国内服务器防 Docker Hub 超时）"
+        description: "【调用方按需传】是否自动转存 mysql:8.0 到 GHCR（国内服务器防 Docker Hub 超时）"
         required: false
         type: boolean
         default: true
       enable_deploy:
-        description: "是否自动部署到云服务器（新项目暂未买服务器时可先设 false）"
+        description: "【调用方按需传】是否自动部署到云服务器（新项目暂未买服务器时可先设 false）"
         required: false
         type: boolean
         default: true
 
+    # 【无需修改】声明接收的业务仓部署密钥（均设 required: false 以兼容仅跑 CI 的 PR 与 enable_deploy=false）
+    # 注意：GITHUB_TOKEN 由 GitHub 自动提供，不需要也不应该在此声明
     secrets:
       SERVER_HOST:
         required: false
@@ -82,6 +100,7 @@ on:
       PROD_ENV_FILE:
         required: false
 
+# 【无需修改】与调用方配合的最小权限声明：拉代码 + 推送/拉取 GHCR 镜像
 permissions:
   contents: read
   packages: write
@@ -89,6 +108,7 @@ permissions:
 jobs:
   # =========================================================
   # Job 1：前端 CI（依赖锁检查 + 类型检查 + 构建）
+  # 【无需修改】通用前端校验流程，版本和目录均由调用方 inputs 传入
   # =========================================================
   frontend-ci:
     name: Frontend CI (TypeCheck & Build)
@@ -113,6 +133,7 @@ jobs:
           cache: pnpm
           cache-dependency-path: ${{ inputs.frontend_dir }}/pnpm-lock.yaml
 
+      # 【全局调优时按需修改】若未来新项目改用 npm/yarn 或不同构建脚本，可在此调整命令
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -121,11 +142,13 @@ jobs:
 
   # =========================================================
   # Job 2：后端 CI（临时 MySQL 8 + 导入 SQL + 集成测试）
+  # 【无需修改】通用后端校验流程，仅在 GitHub 临时 Runner 中运行，不触碰线上数据库
   # =========================================================
   backend-ci:
     name: Backend CI (MySQL 8 Integration Tests)
     runs-on: ubuntu-latest
 
+    # 【全局调优时按需修改】测试用临时数据库版本；若未来升级到 MySQL 8.4 可在此统一改
     services:
       mysql:
         image: mysql:8.0
@@ -151,6 +174,7 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ inputs.backend_dir }}/pom.xml
 
+      # 【无需修改】自动安装 mysql 客户端并按 utf8mb4 导入初始 SQL
       - name: Initialize MySQL schema and seed data
         if: inputs.schema_sql != '' || inputs.data_sql != ''
         env:
@@ -168,6 +192,7 @@ jobs:
             mysql -h 127.0.0.1 -P 3306 -u root --default-character-set=utf8mb4 < "$DATA_SQL"
           fi
 
+      # 【无需修改】覆盖测试数据源密码并执行全量 Maven 单元测试与集成测试
       - name: Run full backend test suite
         working-directory: ${{ inputs.backend_dir }}
         env:
@@ -176,6 +201,7 @@ jobs:
 
   # =========================================================
   # Job 3：构建前后端 Docker 镜像并推送至 GHCR
+  # 【无需修改】仅在 push 到 deploy_branch 或手动触发且前两项 CI 全部通过后执行
   # =========================================================
   build-and-push:
     name: Build & Push Docker Images
@@ -189,6 +215,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # 【无需修改】强制转小写生成符合 GHCR 规范的镜像地址和不可变 sha 标签
       - name: Generate image names and tag
         id: meta
         env:
@@ -204,6 +231,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 【无需修改】复用 GitHub 自动签发的短期 GITHUB_TOKEN 登录 GHCR，无需额外 PAT
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -211,6 +239,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 【无需修改】仅在 GHCR 尚无对应 MySQL 镜像时转存一次，解决国内服务器拉 Docker Hub 超时问题
       - name: Mirror mysql:8.0 to GHCR (only if absent)
         if: inputs.mirror_mysql_to_ghcr
         env:
@@ -222,6 +251,7 @@ jobs:
             docker push "$MYSQL_IMAGE"
           fi
 
+      # 【全局调优时按需修改】默认约定业务仓根目录存在 Dockerfile.backend 和 Dockerfile.web
       - name: Build and push backend image
         uses: docker/build-push-action@v6
         with:
@@ -252,12 +282,14 @@ jobs:
 
   # =========================================================
   # Job 4：部署镜像到服务器 + 健康检查（不干预已有数据库内容）
+  # 【无需修改】核心自动化部署引擎，仅在 enable_deploy=true 且镜像构建成功后执行
   # =========================================================
   deploy:
     name: Deploy Images to Production
     needs: [build-and-push]
     if: inputs.enable_deploy && needs.build-and-push.result == 'success'
     runs-on: ubuntu-latest
+    # 【无需修改】同项目生产部署并发锁，连续 push 时自动排队，避免互相覆盖
     concurrency:
       group: deploy-${{ inputs.app_name }}-production
       cancel-in-progress: false
@@ -284,7 +316,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 校验必填部署 Secrets，缺项时直接给出清晰报错
+          # 【无需修改】前置校验必填部署 Secrets，缺项时直接给出清晰报错
           for var in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_DEPLOY_DIR PROD_ENV_FILE; do
             if [ -z "${!var:-}" ]; then
               echo "ERROR: Missing required repository secret: $var"
@@ -293,13 +325,13 @@ jobs:
           done
           SERVER_PORT="${SERVER_PORT:-22}"
 
-          # 1. 配置临时 SSH 私钥与主机指纹
+          # 1. 【无需修改】配置临时 SSH 私钥（自动清除 Windows \r）与主机指纹
           mkdir -p ~/.ssh
           printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
 
-          # 2. 创建部署目录并同步 docker-compose.yml 与初始 SQL（仅空库首次启动生效）
+          # 2. 【无需修改】创建部署目录并同步 docker-compose.yml 与初始 SQL（仅空库首次启动生效）
           if [ -n "$SCHEMA_SQL" ] || [ -n "$DATA_SQL" ]; then
             ssh -p "$SERVER_PORT" -i ~/.ssh/id_deploy \
               "$SERVER_USER@$SERVER_HOST" \
@@ -325,7 +357,7 @@ jobs:
               "$SERVER_USER@$SERVER_HOST:$SERVER_DEPLOY_DIR/sql/02-data.sql"
           fi
 
-          # 3. 写入 .env、拉取新镜像、重建容器并健康检查
+          # 3. 【无需修改】通过 Base64 安全传输 .env，远程拉取精确版本镜像并重启应用容器
           ENV_B64=$(printf '%s' "$PROD_ENV_FILE" | base64 -w 0)
 
           {
@@ -340,6 +372,7 @@ jobs:
           set -euo pipefail
           cd "$DEPLOY_DIR"
 
+          # 【无需修改】脚本退出时（无论成功失败）自动登出 GHCR，不在服务器残留凭证
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
 
           printf '%s' "$ENV_B64" | base64 -d > .env
@@ -348,6 +381,7 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
           echo "Pulling images with tag: ${IMAGE_TAG}"
 
+          # 【无需修改】mysql 已在运行时仅更新 backend/web（不动数据库与数据卷）；全新空机则整套拉起
           if docker compose ps --status running --services | grep -qx "mysql"; then
             IMAGE_TAG="$IMAGE_TAG" docker compose pull backend web
             IMAGE_TAG="$IMAGE_TAG" docker compose up -d --no-deps backend web
@@ -359,6 +393,7 @@ jobs:
           WEB_PORT=$(grep -E '^WEB_PORT=' .env 2>/dev/null | cut -d '=' -f2 | tr -d '\r" ' || true)
           WEB_PORT=${WEB_PORT:-80}
 
+          # 【全局调优时按需修改】健康检查轮询策略（默认最多 30 次 * 3 秒 = 90 秒）
           echo "Waiting for service (http://127.0.0.1:${WEB_PORT}) to become healthy..."
           HEALTHY=0
           for i in $(seq 1 30); do
@@ -388,6 +423,7 @@ jobs:
             exit 1
           fi
 
+          # 【无需修改】清理更新后残留的旧版本悬空镜像，防止小容量云盘写满
           docker image prune -f
           EOF
           } | ssh -p "$SERVER_PORT" -i ~/.ssh/id_deploy "$SERVER_USER@$SERVER_HOST" "bash -s"
